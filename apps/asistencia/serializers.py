@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 class RegistroAsistenciaOut(BaseModel):
     id: int
     usuario_id: int
+    sesion_id: Optional[str] = None
     tipo: str
     hora: datetime
     notas: Optional[str] = None
@@ -64,3 +65,23 @@ class HistorialManualOut(BaseModel):
     usuario_id: int
     horas_acumuladas: float
     actualizado_en: datetime
+
+
+class BloqueIniciarRequest(BaseModel):
+    notas: Optional[str] = None
+
+
+class BloqueIniciarResponse(BaseModel):
+    sesion_id: str
+    estado: str
+
+
+class HeartbeatRequest(BaseModel):
+    sesion_id: str = Field(min_length=1, max_length=64)
+
+
+class HeartbeatResponse(BaseModel):
+    sesion_id: str
+    estado: str
+    ultimo_heartbeat: Optional[datetime] = None
+    fin_en: Optional[datetime] = None

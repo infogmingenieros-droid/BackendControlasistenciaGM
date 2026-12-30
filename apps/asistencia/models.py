@@ -1,11 +1,10 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from database import Base
-
 
 TZ_PERU = ZoneInfo("America/Lima")
 
@@ -20,6 +19,7 @@ class RegistroAsistencia(Base):
         nullable=False,
         index=True,
     )
+    sesion_id = Column(String(64), nullable=True, index=True)
     tipo = Column(String(20), nullable=False, index=True)
     hora = Column(
         DateTime(timezone=True),
@@ -33,6 +33,25 @@ class RegistroAsistencia(Base):
         DateTime(timezone=True),
         default=lambda: datetime.now(TZ_PERU),
     )
+
+    usuario = relationship("Usuario", foreign_keys=[usuario_id])
+
+
+class SesionAsistencia(Base):
+    __tablename__ = "sesiones_asistencia"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    sesion_id = Column(String(64), nullable=False, unique=True, index=True)
+    usuario_id = Column(
+        Integer,
+        ForeignKey("usuariosPrueba.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    estado = Column(String(10), nullable=False, default="ACTIVA")
+    inicio_en = Column(DateTime(timezone=True), nullable=False)
+    ultimo_heartbeat = Column(DateTime(timezone=True), nullable=False)
+    fin_en = Column(DateTime(timezone=True), nullable=True)
 
     usuario = relationship("Usuario", foreign_keys=[usuario_id])
 

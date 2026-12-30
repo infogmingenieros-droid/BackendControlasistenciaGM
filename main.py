@@ -1,37 +1,40 @@
+import asyncio
 import os
+
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from routers import usuarios as usuarios_router 
-from database import Base, engine
-from routers import auth as auth_router
-from routers import equipo as equipo_router
-from routers import rastreador as rastreador_router
-from routers import cliente as cliente_router
-from routers import etiqueta as etiqueta_router
-from routers import proyecto as proyecto_router
-from routers import panel as panel_router
-from routers import informes as informes_router
+
+from apps.asistencia.urls import router as asistencia_router
+from apps.asistencia.services import cerrar_sesiones_vencidas
+from database import Base, SessionLocal, engine
 from routers import auditoria as auditoria_router
-from routers import asistencia as asistencia_router
+from routers import auth as auth_router
+from routers import cliente as cliente_router
+from routers import equipo as equipo_router
+from routers import etiqueta as etiqueta_router
 from routers import horario as horario_router
-from routers import perfil as perfil_router
+from routers import informes as informes_router
 from routers import justificaciones
-import auditoria_models  # noqa: F401
-import rastreador_models  # noqa: F401
-import equipo_models  # noqa: F401
-import cliente_models  # noqa: F401
-import proyecto_models  # noqa: F401
-import proyecto_auditoria_models  # noqa: F401
-import asistencia_models  # noqa: F401
-import horario_models  # noqa: F401
-import perfil_models  # noqa: F401
-import justificacion_models  # noqa: F401
-import refresh_models  # noqa: F401
+from routers import panel as panel_router
+from routers import perfil as perfil_router
+from routers import proyecto as proyecto_router
+from routers import rastreador as rastreador_router
+from routers import usuarios as usuarios_router
+import apps.asistencia.models
+import auditoria_models
+import cliente_models
+import equipo_models
+import horario_models
+import justificacion_models
+import perfil_models
+import proyecto_auditoria_models
+import proyecto_models
+import rastreador_models
+import refresh_models
 
 load_dotenv()
 
-# Crea todas las tablas en la BD si no existen
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
@@ -40,16 +43,13 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# ── CORS ──────────────────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        # Desarrollo local
         "http://localhost:5173",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:3000",
-        # Producción (railway)
         "https://frontendcontrolasistenciagm-production.up.railway.app",
     ],
     allow_credentials=True,
@@ -57,7 +57,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(auth_router.router)
 app.include_router(rastreador_router.router)
 app.include_router(usuarios_router.router)
@@ -68,12 +67,30 @@ app.include_router(proyecto_router.router)
 app.include_router(panel_router.router)
 app.include_router(informes_router.router)
 app.include_router(auditoria_router.router)
-app.include_router(asistencia_router.router)
+app.include_router(asistencia_router)
 app.include_router(horario_router.router)
 app.include_router(perfil_router.router)
 app.include_router(justificaciones.router)
 
-# ── Health check ──────────────────────────────────────────────────────────────
+
+async def _loop_cerrar_sesiones():
+    while True:
+        db = SessionLocal()
+        try:
+            cerrar_sesiones_vencidas(db)
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def startup():
+    asyncio.create_task(_loop_cerrar_sesiones())
+
+
 @app.get("/", tags=["Root"])
 def root():
     return {"mensaje": "API Control de Asistencia GM activa", "docs": "/docs"}
+

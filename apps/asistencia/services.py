@@ -1,38 +1,27 @@
 from datetime import date, datetime, time, timedelta
+import logging
 from typing import List, Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
-from asistencia_models import HistorialHorasPracticas, RegistroAsistencia
-from asistencia_schemas import (
-    AsistenciaHoyResponse,
-    HistorialManualCrear,
-    HistorialManualOut,
-    RegistroAsistenciaCrear,
-    RegistroAsistenciaOut,
-    ResumenAsistenciaUsuario,
-)
+logger = logging.getLogger(__name__)
+
+from apps.asistencia.models import HistorialHorasPracticas, RegistroAsistencia, SesionAsistencia
+from apps.asistencia.serializers import AsistenciaHoyResponse, ResumenAsistenciaUsuario
 from auditoria_helper import registrar_auditoria
-from database import get_db
-from justificacion_models import Justificacion
 from horario_models import HorarioBloque
+from justificacion_models import Justificacion
 from models import Usuario
 from perfil_models import PerfilUsuario
-from security import get_usuario_actual, requiere_admin
-
 
 TZ_PERU = ZoneInfo("America/Lima")
 
-router = APIRouter(prefix="/asistencia", tags=["Asistencia"])
-
 META_SEMANAL_BASE_HORAS = 40.0
-META_SEMANAL_BASE_SEGUNDOS = int(META_SEMANAL_BASE_HORAS * 3600)  # 144000
-# Tope semanal usado solo para el cálculo de deuda. Las horas extra por
-# encima de 40 h no reducen la deuda ni la meta de la semana siguiente.
-TOPE_SEMANAL_DEUDA_SEGUNDOS = META_SEMANAL_BASE_SEGUNDOS  # 144000
-
+META_SEMANAL_BASE_SEGUNDOS = int(META_SEMANAL_BASE_HORAS * 3600)
+TOPE_SEMANAL_DEUDA_SEGUNDOS = META_SEMANAL_BASE_SEGUNDOS
+GRACE_HEARTBEAT = timedelta(minutes=3)
 
 def _segundos_computables_semana(segundos_trabajados: int) -> int:
     """Horas de una semana que cuentan para la deuda (máximo 40 h).
@@ -59,8 +48,9 @@ def _rango_fecha(fecha: date) -> tuple[datetime, datetime]:
     return inicio, fin
 
 
-def _normalizar_hora(hora: datetime) -> datetime:
-    # MySQL puede devolver naive los DateTime; se interpretan como hora local.
+def _normalizar_hora(hora: Optional[datetime]) -> Optional[datetime]:
+    if hora is None:
+        return None
     if hora.tzinfo is None:
         return hora.replace(tzinfo=TZ_PERU)
     return hora.astimezone(TZ_PERU)
@@ -70,6 +60,7 @@ def _registro_a_salida(registro: RegistroAsistencia) -> dict:
     return {
         "id": registro.id,
         "usuario_id": registro.usuario_id,
+        "sesion_id": registro.sesion_id,
         "tipo": registro.tipo,
         "hora": _normalizar_hora(registro.hora),
         "notas": registro.notas,
@@ -123,6 +114,36 @@ def obtener_estado_asistencia(registros: List[RegistroAsistencia]) -> str:
     return "SIN_ENTRADA"
 
 
+def _ultimo_registro_reciente(
+    db: Session, usuario_id: int, ahora: datetime, bloquear: bool = False
+) -> Optional[RegistroAsistencia]:
+    desde = ahora - timedelta(hours=24)
+    consulta = (
+        db.query(RegistroAsistencia)
+        .filter(
+            RegistroAsistencia.usuario_id == usuario_id,
+            RegistroAsistencia.hora >= desde,
+            RegistroAsistencia.hora <= ahora,
+        )
+        .order_by(RegistroAsistencia.hora.desc(), RegistroAsistencia.id.desc())
+    )
+    if bloquear:
+        consulta = consulta.with_for_update()
+    return consulta.first()
+
+
+def _estado_actual_usuario(
+    db: Session, usuario_id: int, ahora: datetime, bloquear: bool = False
+) -> tuple[List[RegistroAsistencia], str]:
+    registros = _obtener_registros_fecha(db, usuario_id, ahora.date(), bloquear=bloquear)
+    if registros:
+        return registros, obtener_estado_asistencia(registros)
+    ultimo = _ultimo_registro_reciente(db, usuario_id, ahora, bloquear=bloquear)
+    if ultimo is not None and ultimo.tipo in ("ENTRADA", "BREAK_INICIO", "BREAK_FIN"):
+        return [ultimo], obtener_estado_asistencia([ultimo])
+    return [], "SIN_ENTRADA"
+
+
 def _crear_registro(
     db: Session,
     usuario: Usuario,
@@ -130,7 +151,6 @@ def _crear_registro(
     notas: Optional[str],
     request: Request,
 ) -> dict:
-    # El bloqueo serializa las validaciones y escrituras de un mismo usuario.
     usuario_bloqueado = (
         db.query(Usuario)
         .filter(Usuario.id == usuario.id)
@@ -141,32 +161,29 @@ def _crear_registro(
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
     ahora = datetime.now(TZ_PERU)
-    registros = _obtener_registros_fecha(
-        db, usuario.id, ahora.date(), bloquear=True
+    registros, estado = _estado_actual_usuario(db, usuario.id, ahora, bloquear=True)
+    ultima_entrada_idx = max(
+        (i for i, r in enumerate(registros) if r.tipo == "ENTRADA"),
+        default=-1,
     )
-    estado = obtener_estado_asistencia(registros)
+    bloque_actual = registros[ultima_entrada_idx:] if ultima_entrada_idx >= 0 else []
 
     if tipo == "ENTRADA":
-        if any(registro.tipo == "ENTRADA" for registro in registros):
+        if estado not in ("SIN_ENTRADA", "FINALIZADO"):
             raise HTTPException(
                 status_code=400,
-                detail="Ya registraste tu entrada hoy",
-            )
-        if estado != "SIN_ENTRADA":
-            raise HTTPException(
-                status_code=400,
-                detail="No puedes registrar entrada después de iniciar tu jornada",
+                detail="Debes registrar tu salida antes de iniciar una nueva entrada",
             )
     elif tipo == "BREAK_INICIO":
-        if any(registro.tipo == "BREAK_INICIO" for registro in registros):
-            raise HTTPException(
-                status_code=400,
-                detail="Ya registraste un descanso hoy",
-            )
         if estado != "TRABAJANDO":
             raise HTTPException(
                 status_code=400,
                 detail="Solo puedes iniciar un descanso mientras estás trabajando",
+            )
+        if any(r.tipo == "BREAK_INICIO" for r in bloque_actual):
+            raise HTTPException(
+                status_code=400,
+                detail="Ya registraste un descanso en este bloque",
             )
     elif tipo == "BREAK_FIN":
         if estado != "EN_BREAK":
@@ -175,11 +192,6 @@ def _crear_registro(
                 detail="No tienes un descanso activo",
             )
     elif tipo == "SALIDA":
-        if any(registro.tipo == "SALIDA" for registro in registros):
-            raise HTTPException(
-                status_code=400,
-                detail="Ya registraste tu salida hoy",
-            )
         if estado == "EN_BREAK":
             raise HTTPException(
                 status_code=400,
@@ -200,6 +212,20 @@ def _crear_registro(
     )
     db.add(registro)
     db.flush()
+
+    if tipo == "SALIDA":
+        sesion_activa = (
+            db.query(SesionAsistencia)
+            .filter(
+                SesionAsistencia.usuario_id == usuario.id,
+                SesionAsistencia.estado == "ACTIVA",
+            )
+            .with_for_update()
+            .first()
+        )
+        if sesion_activa is not None:
+            sesion_activa.estado = "CERRADA"
+            sesion_activa.fin_en = ahora
 
     registrar_auditoria(
         db=db,
@@ -271,10 +297,6 @@ def _deuda_horas_semanas_finalizadas(
         fechas_usuario if fechas_usuario is not None else (None, None)
     )
 
-    # El inicio de rastreo manda: las semanas anteriores al corte no generan
-    # deuda. La semana en la que cae el corte también se condona para no
-    # cobrar deuda por días previos al corte (mismo criterio que ya se usaba
-    # con fecha_inicio_practicas).
     if fecha_inicio_rastreo is not None:
         if lunes_semana_anterior < fecha_inicio_rastreo:
             return 0
@@ -309,10 +331,6 @@ def _deuda_horas_semanas_finalizadas(
         )
         segundos_trabajados += efectivo
 
-    # Regla de negocio: la meta semanal es siempre 40 h y las horas extra de
-    # la semana no generan crédito. Se aplica el tope una sola vez, sobre el
-    # total de la semana (no por día), porque el excedente de un día puede
-    # compensar un faltante de otro dentro de la misma semana.
     return _deuda_semana_desde_segundos(segundos_trabajados)
 
 
@@ -324,223 +342,40 @@ def _tiempo_efectivo_dia(
     registros: List[RegistroAsistencia],
     ahora: datetime,
 ) -> tuple[int, int, int]:
-    entrada = next(
-        (_normalizar_hora(registro.hora) for registro in registros if registro.tipo == "ENTRADA"),
-        None,
-    )
-    if entrada is None:
-        return 0, 0, 0
-
-    salida = next(
-        (_normalizar_hora(registro.hora) for registro in registros if registro.tipo == "SALIDA"),
-        None,
-    )
-    fin_jornada = salida or ahora
-    if fin_jornada < entrada:
-        fin_jornada = entrada
-
+    entrada_actual: Optional[datetime] = None
     break_inicio: Optional[datetime] = None
-    segmentos_break: list[tuple[datetime, datetime]] = []
+    segundos_trabajados = 0
+    segundos_break = 0
+
     for registro in registros:
         momento = _normalizar_hora(registro.hora)
-        if registro.tipo == "BREAK_INICIO" and break_inicio is None:
-            break_inicio = momento
-        elif registro.tipo == "BREAK_FIN" and break_inicio is not None:
-            if momento >= break_inicio:
-                segmentos_break.append((break_inicio, momento))
+        if momento is None:
+            continue
+        if registro.tipo == "ENTRADA":
+            if entrada_actual is None:
+                entrada_actual = momento
+        elif registro.tipo == "BREAK_INICIO":
+            if entrada_actual is not None and break_inicio is None:
+                break_inicio = momento
+        elif registro.tipo == "BREAK_FIN":
+            if break_inicio is not None and momento >= break_inicio:
+                segundos_break += int((momento - break_inicio).total_seconds())
+            break_inicio = None
+        elif registro.tipo == "SALIDA":
+            if entrada_actual is not None and momento >= entrada_actual:
+                if break_inicio is not None and momento >= break_inicio:
+                    segundos_break += int((momento - break_inicio).total_seconds())
+                    break_inicio = None
+                segundos_trabajados += int((momento - entrada_actual).total_seconds())
+            entrada_actual = None
             break_inicio = None
 
-    if break_inicio is not None and break_inicio < fin_jornada:
-        segmentos_break.append((break_inicio, fin_jornada))
+    if entrada_actual is not None and ahora >= entrada_actual:
+        if break_inicio is not None and ahora >= break_inicio:
+            segundos_break += int((ahora - break_inicio).total_seconds())
+        segundos_trabajados += int((ahora - entrada_actual).total_seconds())
 
-    segundos_break = sum(
-        max(0, int((min(fin, fin_jornada) - max(inicio, entrada)).total_seconds()))
-        for inicio, fin in segmentos_break
-        if fin >= entrada and inicio <= fin_jornada
-    )
-    # Regla de negocio: el break es solo informativo, NO se descuenta del total.
-    segundos_efectivos = max(0, int((fin_jornada - entrada).total_seconds()))
-    return (
-        segundos_efectivos,
-        segundos_break,
-        int((fin_jornada - entrada).total_seconds()),
-    )
-
-
-@router.get("/resumen-horas")
-def resumen_horas(
-    fecha: Optional[date] = None,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    hoy = fecha or _fecha_hoy()
-    ahora = datetime.now(TZ_PERU)
-    fecha_fin_semana = hoy
-    lunes = hoy - timedelta(days=hoy.weekday())
-
-    registros_hoy = _registros_fecha(db, usuario.id, hoy)
-    horas_objetivo, hora_inicio = _horas_horario_fecha(db, usuario.id, hoy)
-    segundos_objetivo = int(horas_objetivo * 3600)
-
-    trabajando, en_break, presencia = _tiempo_efectivo_dia(
-        registros_hoy,
-        ahora if hoy == _fecha_hoy() else datetime.combine(
-            hoy, time.max, tzinfo=TZ_PERU
-        ),
-    )
-    pendiente = max(0, segundos_objetivo - trabajando)
-    entrada = next(
-        (
-            _normalizar_hora(registro.hora)
-            for registro in registros_hoy
-            if registro.tipo == "ENTRADA"
-        ),
-        None,
-    )
-    estado_dia = "SIN_ENTRADA"
-    if entrada is not None:
-        estado_dia = obtener_estado_asistencia(registros_hoy)
-
-    tardanza = False
-    minutos_tardanza = 0
-    if entrada is not None and hora_inicio is not None:
-        inicio_programado = datetime.combine(
-            hoy,
-            time(hour=hora_inicio),
-            tzinfo=TZ_PERU,
-        )
-        minutos_tardanza = max(
-            0,
-            int((entrada - inicio_programado).total_seconds() // 60),
-        )
-        tardanza = entrada > inicio_programado + timedelta(minutes=30)
-
-    inicio_semana = lunes
-    registros_semana = []
-    for dia in range(7):
-        fecha_dia = inicio_semana + timedelta(days=dia)
-        if fecha_dia > fecha_fin_semana:
-            break
-        registros_semana.extend(_registros_fecha(db, usuario.id, fecha_dia))
-
-    corte_semana = usuario.fecha_inicio_rastreo
-    segundos_semana = 0
-    for dia in range((fecha_fin_semana - lunes).days + 1):
-        fecha_dia = lunes + timedelta(days=dia)
-        if corte_semana is not None and fecha_dia < corte_semana:
-            continue
-        efectivo, _, _ = _tiempo_efectivo_dia(
-            _registros_fecha(db, usuario.id, fecha_dia),
-            ahora if fecha_dia == _fecha_hoy() else datetime.combine(
-                fecha_dia, time.max, tzinfo=TZ_PERU
-            ),
-        )
-        segundos_semana += efectivo
-
-    meta_base = _meta_semanal_base(db, usuario.id, lunes)
-    segundos_deuda = _deuda_horas_semanas_finalizadas(db, usuario.id, lunes)
-    meta_ajustada = meta_base + (segundos_deuda / 3600)
-    mensaje_deuda = None
-    if segundos_deuda > 0:
-        horas_deuda = segundos_deuda / 3600
-        mensaje_deuda = (
-            f"Tienes {horas_deuda:g} horas pendientes de semanas anteriores. "
-            f"Meta ajustada: {meta_ajustada:g}h"
-        )
-
-    tarde_semana = 0
-    for dia in range((hoy - lunes).days + 1):
-        fecha_dia = lunes + timedelta(days=dia)
-        registros_dia = _registros_fecha(db, usuario.id, fecha_dia)
-        entrada_dia = next(
-            (
-                _normalizar_hora(registro.hora)
-                for registro in registros_dia
-                if registro.tipo == "ENTRADA"
-            ),
-            None,
-        )
-        _, hora_inicio_dia = _horas_horario_fecha(db, usuario.id, fecha_dia)
-        if entrada_dia is not None and hora_inicio_dia is not None:
-            inicio_dia = datetime.combine(
-                fecha_dia,
-                time(hour=hora_inicio_dia),
-                tzinfo=TZ_PERU,
-            )
-            if entrada_dia > inicio_dia + timedelta(minutes=30):
-                tarde_semana += 1
-
-    historial = (
-        db.query(HistorialHorasPracticas)
-        .filter(HistorialHorasPracticas.usuario_id == usuario.id)
-        .first()
-    )
-    horas_historial = float(historial.horas_acumuladas) if historial else 0.0
-
-    return {
-        "usuario_id": usuario.id,
-        "fecha": hoy.isoformat(),
-        "diario": {
-            "horas_objetivo": horas_objetivo,
-            "segundos_objetivo": segundos_objetivo,
-            "trabajando_segundos": trabajando,
-            "en_break_segundos": en_break,
-            "pendiente_segundos": pendiente,
-            "presencia_segundos": presencia,
-            "estado": estado_dia,
-        },
-        "tardanza": {
-            "aplica": tardanza,
-            "minutos_desde_inicio": minutos_tardanza,
-            "tolerancia_minutos": 30,
-            "cantidad_semana": tarde_semana,
-        },
-        "semanal": {
-            "meta_base_horas": meta_base,
-            "meta_ajustada_horas": meta_ajustada,
-            "trabajadas_segundos": segundos_semana,
-            "pendiente_segundos": max(
-                0,
-                int(meta_ajustada * 3600) - segundos_semana,
-            ),
-            "horas_deuda_semana_anterior": segundos_deuda / 3600,
-            "mensaje_deuda": mensaje_deuda,
-            "semana_inicio": lunes.isoformat(),
-            "semana_fin": (lunes + timedelta(days=6)).isoformat(),
-        },
-        "historial_practicas": {
-            "horas_acumuladas": horas_historial,
-        },
-    }
-
-
-@router.post("/historial-manual", response_model=HistorialManualOut)
-def registrar_historial_manual(
-    datos: HistorialManualCrear,
-    db: Session = Depends(get_db),
-    _: Usuario = Depends(requiere_admin),
-):
-    usuario = db.query(Usuario).filter(Usuario.id == datos.usuario_id).first()
-    if usuario is None:
-        raise HTTPException(status_code=404, detail="Usuario no encontrado")
-
-    historial = (
-        db.query(HistorialHorasPracticas)
-        .filter(HistorialHorasPracticas.usuario_id == datos.usuario_id)
-        .first()
-    )
-    if historial is None:
-        historial = HistorialHorasPracticas(usuario_id=datos.usuario_id)
-        db.add(historial)
-
-    historial.horas_acumuladas = datos.horas_acumuladas
-    db.commit()
-    db.refresh(historial)
-    return HistorialManualOut(
-        usuario_id=historial.usuario_id,
-        horas_acumuladas=float(historial.horas_acumuladas),
-        actualizado_en=_normalizar_hora(historial.actualizado_en),
-    )
+    return segundos_trabajados, segundos_break, segundos_trabajados
 
 
 def _respuesta_personal(
@@ -564,6 +399,8 @@ def _respuesta_personal(
     )
 
     estado = obtener_estado_asistencia(registros)
+    if not registros and fecha == _fecha_hoy():
+        _, estado = _estado_actual_usuario(db, usuario_id, ahora_peru(), bloquear=False)
     if justificacion_falta is not None:
         estado = "FALTA_JUSTIFICADA"
 
@@ -640,8 +477,6 @@ def _resumen_usuarios(
         if inicio_break is not None and fin_break is not None:
             duracion_break = int((fin_break - inicio_break).total_seconds())
         avatar_url = perfil.avatar_url if perfil else None
-        # El inicio de rastreo manda; si no existe, se mantiene el filtro
-        # actual por fecha_inicio_practicas (o todo el historial si es NULL).
         corte_acumulado = (
             usuario.fecha_inicio_rastreo
             if usuario.fecha_inicio_rastreo is not None
@@ -702,83 +537,166 @@ def _resumen_usuarios(
     return resumen
 
 
-@router.post("/entrada", response_model=RegistroAsistenciaOut)
-def registrar_entrada(
-    request: Request,
-    datos: Optional[RegistroAsistenciaCrear] = None,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _crear_registro(
-        db, usuario, "ENTRADA", datos.notas if datos else None, request
+
+def ahora_peru() -> datetime:
+    return datetime.now(TZ_PERU)
+
+
+def iniciar_bloque_service(db: Session, usuario: Usuario, request: Request, notas: Optional[str]):
+    ahora = ahora_peru()
+    usuario_bloqueado = (
+        db.query(Usuario)
+        .filter(Usuario.id == usuario.id)
+        .with_for_update()
+        .first()
     )
+    if usuario_bloqueado is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
-
-@router.post("/break/iniciar", response_model=RegistroAsistenciaOut)
-def iniciar_break(
-    request: Request,
-    datos: Optional[RegistroAsistenciaCrear] = None,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _crear_registro(
-        db, usuario, "BREAK_INICIO", datos.notas if datos else None, request
+    sesion_activa = (
+        db.query(SesionAsistencia)
+        .filter(
+            SesionAsistencia.usuario_id == usuario.id,
+            SesionAsistencia.estado == "ACTIVA",
+        )
+        .with_for_update()
+        .first()
     )
+    if sesion_activa:
+        return {"sesion_id": sesion_activa.sesion_id, "estado": sesion_activa.estado}
 
+    _, estado = _estado_actual_usuario(db, usuario.id, ahora, bloquear=True)
 
-@router.post("/break/terminar", response_model=RegistroAsistenciaOut)
-def terminar_break(
-    request: Request,
-    datos: Optional[RegistroAsistenciaCrear] = None,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _crear_registro(
-        db, usuario, "BREAK_FIN", datos.notas if datos else None, request
+    import uuid
+    sesion_id = str(uuid.uuid4())
+    sesion = SesionAsistencia(
+        sesion_id=sesion_id,
+        usuario_id=usuario.id,
+        estado="ACTIVA",
+        inicio_en=ahora,
+        ultimo_heartbeat=ahora,
     )
+    db.add(sesion)
+
+    if estado in ("SIN_ENTRADA", "FINALIZADO"):
+        db.add(
+            RegistroAsistencia(
+                usuario_id=usuario.id,
+                sesion_id=sesion_id,
+                tipo="ENTRADA",
+                hora=ahora,
+                ip_address=request.client.host if request.client else None,
+                notas=notas,
+            )
+        )
+    elif estado in ("TRABAJANDO", "EN_BREAK"):
+        pass
+    else:
+        raise HTTPException(status_code=400, detail="No puedes iniciar un bloque en este estado")
+
+    db.commit()
+    return {"sesion_id": sesion_id, "estado": "ACTIVA"}
 
 
-@router.post("/salida", response_model=RegistroAsistenciaOut)
-def registrar_salida(
-    request: Request,
-    datos: Optional[RegistroAsistenciaCrear] = None,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _crear_registro(
-        db, usuario, "SALIDA", datos.notas if datos else None, request
+def heartbeat_service(db: Session, usuario: Usuario, request: Request, sesion_id: str):
+    sesion_id_limpio = (sesion_id or "").strip()
+    if not sesion_id_limpio:
+        raise HTTPException(status_code=400, detail="sesion_id inválido")
+
+    ahora = ahora_peru()
+    sesion = (
+        db.query(SesionAsistencia)
+        .filter(
+            SesionAsistencia.sesion_id == sesion_id_limpio,
+            SesionAsistencia.usuario_id == usuario.id,
+        )
+        .with_for_update()
+        .first()
     )
+    if sesion is None:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+
+    if sesion.estado != "ACTIVA":
+        return {
+            "sesion_id": sesion.sesion_id,
+            "estado": sesion.estado,
+            "ultimo_heartbeat": sesion.ultimo_heartbeat,
+            "fin_en": sesion.fin_en,
+        }
+
+    ultimo = _normalizar_hora(sesion.ultimo_heartbeat) if sesion.ultimo_heartbeat is not None else None
+    if ultimo is not None and (ahora - ultimo) > GRACE_HEARTBEAT:
+        sesion.estado = "CERRADA"
+        sesion.fin_en = ultimo
+        db.add(
+            RegistroAsistencia(
+                usuario_id=usuario.id,
+                sesion_id=sesion.sesion_id,
+                tipo="SALIDA",
+                hora=ultimo,
+                ip_address=request.client.host if request.client else None,
+                notas="Cierre automático por falta de heartbeat",
+            )
+        )
+        db.commit()
+        return {
+            "sesion_id": sesion.sesion_id,
+            "estado": "CERRADA",
+            "ultimo_heartbeat": sesion.ultimo_heartbeat,
+            "fin_en": sesion.fin_en,
+        }
+
+    sesion.ultimo_heartbeat = ahora
+    db.commit()
+    db.refresh(sesion)
+    return {
+        "sesion_id": sesion.sesion_id,
+        "estado": sesion.estado,
+        "ultimo_heartbeat": sesion.ultimo_heartbeat,
+        "fin_en": sesion.fin_en,
+    }
 
 
-@router.get("/hoy", response_model=AsistenciaHoyResponse)
-def asistencia_hoy(
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _respuesta_personal(db, usuario.id, _fecha_hoy())
-
-
-@router.get("/por-fecha", response_model=AsistenciaHoyResponse)
-def asistencia_por_fecha(
-    fecha: date,
-    db: Session = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
-):
-    return _respuesta_personal(db, usuario.id, fecha)
-
-
-@router.get("/admin/hoy", response_model=List[ResumenAsistenciaUsuario])
-def asistencia_admin_hoy(
-    db: Session = Depends(get_db),
-    _: Usuario = Depends(requiere_admin),
-):
-    return _resumen_usuarios(db, _fecha_hoy())
-
-
-@router.get("/admin/por-fecha", response_model=List[ResumenAsistenciaUsuario])
-def asistencia_admin_por_fecha(
-    fecha: date,
-    db: Session = Depends(get_db),
-    _: Usuario = Depends(requiere_admin),
-):
-    return _resumen_usuarios(db, fecha)
+def cerrar_sesiones_vencidas(db: Session) -> int:
+    ahora = ahora_peru()
+    limite = ahora - GRACE_HEARTBEAT
+    sesiones = (
+        db.query(SesionAsistencia)
+        .filter(SesionAsistencia.estado == "ACTIVA")
+        .all()
+    )
+    cerradas = 0
+    for sesion in sesiones:
+        ultimo = sesion.ultimo_heartbeat
+        if ultimo is None:
+            continue
+        ultimo = _normalizar_hora(ultimo)
+        if ultimo > limite:
+            continue
+        sesion_activa = (
+            db.query(SesionAsistencia)
+            .filter(
+                SesionAsistencia.id == sesion.id,
+                SesionAsistencia.estado == "ACTIVA",
+            )
+            .with_for_update()
+            .first()
+        )
+        if sesion_activa is None:
+            continue
+        ultimo = _normalizar_hora(sesion_activa.ultimo_heartbeat)
+        sesion_activa.estado = "CERRADA"
+        sesion_activa.fin_en = ultimo
+        db.add(
+            RegistroAsistencia(
+                usuario_id=sesion_activa.usuario_id,
+                sesion_id=sesion_activa.sesion_id,
+                tipo="SALIDA",
+                hora=ultimo,
+                ip_address=None,
+                notas="Cierre automático por falta de heartbeat",
+            )
+        )
+        cerradas += 1
+        db.commit()
+    return cerradas
