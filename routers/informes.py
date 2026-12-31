@@ -352,8 +352,6 @@ def exportar_informe_tiempo(
 
     if usuario_id is not None:
         query = query.filter(TiempoRegistro.usuario_id == usuario_id)
-    else:
-        query = query.filter(TiempoRegistro.usuario_id == usuario_actual.id)
 
     filas = query.order_by(TiempoRegistro.inicio.desc()).all()
 
@@ -412,7 +410,7 @@ def exportar_informe_tiempo(
     headers = {"Content-Disposition": f"attachment; filename={nombre_archivo}.csv"}
     return StreamingResponse(
         io.BytesIO(contenido_bytes),
-        media_type="text/csv",
+        media_type="text/csv; charset=utf-8",
         headers=headers
     )
 
@@ -463,8 +461,6 @@ def datos_informe_tiempo(
 
     if usuario_id is not None:
         query = query.filter(TiempoRegistro.usuario_id == usuario_id)
-    else:
-        query = query.filter(TiempoRegistro.usuario_id == usuario_actual.id)
 
     if proyecto_id is not None:
         query = query.filter(TiempoRegistro.proyecto_id == proyecto_id)
@@ -605,8 +601,6 @@ def exportar_informe_pdf(
 
     if usuario_id is not None:
         query = query.filter(TiempoRegistro.usuario_id == usuario_id)
-    else:
-        query = query.filter(TiempoRegistro.usuario_id == usuario_actual.id)
 
     if proyecto_id is not None:
         query = query.filter(TiempoRegistro.proyecto_id == proyecto_id)
